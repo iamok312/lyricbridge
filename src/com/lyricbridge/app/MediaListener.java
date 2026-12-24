@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.service.notification.NotificationListenerService;
 import android.util.Log;
+import android.view.KeyEvent;
 
 import java.util.List;
 
@@ -74,12 +75,18 @@ public class MediaListener extends NotificationListenerService
     private long lastPushWallMs;
     private int jumpGen;
     private int idleTicks;
+    private int pollTicks;
     private boolean jumpPending;
     /** Счётчик смены обложки: без него sig не менялся при новой картинке того же трека. */
     private int artSeq;
     /** Удерживаем позицию после seek, пока плеер не догонит. */
     private volatile long seekPos = -1;
     private volatile long seekUntil;
+    /** Когда мы увидели переход из паузы в игру (для Timing.position). */
+    private long resumedAt;
+    private boolean wasPlaying;
+    private boolean seenState;
+    private static final String APPLE_MUSIC = "com.apple.android.music";
 
     private volatile List<Lrc.Line> lines;
     private volatile String trackKey = "";
@@ -114,6 +121,10 @@ public class MediaListener extends NotificationListenerService
                     }
                 } else {
                     idleTicks = 0;
+                }
+                if (sessionManager != null && ++pollTicks % 2 == 0) {
+                    onActiveSessionsChanged(sessionManager.getActiveSessions(
+                            new ComponentName(MediaListener.this, MediaListener.class)));
                 }
                 refresh();
             } catch (Throwable t) {
@@ -185,20 +196,27 @@ public class MediaListener extends NotificationListenerService
     @Override
     public void onActiveSessionsChanged(List<MediaController> controllers) {
         MediaController picked = null;
+        boolean pickedPlaying = false;
         if (controllers != null) {
             String self = getPackageName();
             for (MediaController c : controllers) {
-                if (c == null || c.getMetadata() == null) {
+                if (c == null || self.equals(c.getPackageName())
+                        || Store.excluded(MediaListener.this).contains(c.getPackageName())) {
                     continue;
                 }
-                if (self.equals(c.getPackageName())) {
+                boolean current = controller != null
+                        && c.getSessionToken().equals(controller.getSessionToken());
+                if (c.getMetadata() == null && !current) {
                     continue;
                 }
-                if (Store.excluded(MediaListener.this).contains(c.getPackageName())) {
-                    continue;
+                PlaybackState ps = c.getPlaybackState();
+                boolean playing = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
+                // Играющая сессия важнее; при равенстве держимся за текущую.
+                if (picked == null || (playing && !pickedPlaying)
+                        || (current && playing == pickedPlaying)) {
+                    picked = c;
+                    pickedPlaying = playing;
                 }
-                picked = c;
-                break;
             }
         }
         if (picked == controller) {
@@ -222,6 +240,12 @@ public class MediaListener extends NotificationListenerService
             }
         }
         controller = picked;
+        resumedAt = 0;
+        seenState = false;
+        seekPos = -1;
+        jumpPending = false;
+        lastPushState = -1;
+        lastPushWallMs = 0;
         snapPackage = picked == null ? "" : picked.getPackageName();
         if (picked != null) {
             Store.markRecent(this, snapPackage);
@@ -288,6 +312,13 @@ public class MediaListener extends NotificationListenerService
         }
 
         if (!newTrack) {
+            // Длительность может прийти позже названия: ищем текст заново,
+            // уже с проверкой длительности.
+            if (durLocal > 0 && durMs <= 0) {
+                durMs = durLocal;
+                snapDurSec = durLocal / 1000L;
+                fetchLyrics(artist, title, snapDurSec, lastSessionLrc);
+            }
             return;
         }
         trackKey = key;
@@ -324,10 +355,8 @@ public class MediaListener extends NotificationListenerService
             if (cached != null) {
                 List<Lrc.Line> parsedCache = Lrc.parse(cached);
                 if (!parsedCache.isEmpty()) {
-                    if (parsedCache.get(0).timeMs > 0) {
-                        cached = "[00:00.00]" + t + "\n" + cached;
-                        parsedCache = Lrc.parse(cached);
-                    }
+                    cached = Timing.withIntro(cached, t);
+                    parsedCache = Lrc.parse(cached);
                     lines = parsedCache;
                     lrcRaw = cached;
                     forcePush = true;
@@ -400,22 +429,8 @@ public class MediaListener extends NotificationListenerService
                         writeCache(fa, ft, fsec, raw);
                     }
                 }
+                raw = Timing.withIntro(raw, ft);
                 List<Lrc.Line> parsed = Lrc.parse(raw);
-                // ColorOS при индексе 0 показывает название песни, а не строку
-                // текста (getCurrentLyric -> getSongInfo). Чтобы на вступлении
-                // на экране был текст, ставим на 0 название, на 0.5 с — первую
-                // строку, а её оригинал из списка убираем (без дубликата).
-                if (parsed.size() > 0 && parsed.get(0).timeMs > 0) {
-                    StringBuilder sb = new StringBuilder();
-                    sb.append("[00:00.00]").append(ft).append('\n');
-                    sb.append("[00:00.50]").append(parsed.get(0).text).append('\n');
-                    for (int i = 1; i < parsed.size(); i++) {
-                        Lrc.Line ln = parsed.get(i);
-                        sb.append(Lrc.timeTag(ln.timeMs)).append(ln.text).append('\n');
-                    }
-                    raw = sb.toString();
-                    parsed = Lrc.parse(raw);
-                }
                 synchronized (MediaListener.this) {
                     if (myGen != fetchGen) {
                         return;
@@ -498,29 +513,24 @@ public class MediaListener extends NotificationListenerService
         long posMs = 0L;
         PlaybackState st = controller == null ? null : controller.getPlaybackState();
         if (st != null) {
-            posMs = st.getPosition();
-            if (st.getState() == PlaybackState.STATE_PLAYING) {
-                long drift = SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime();
-                // После долгой паузы drift огромный: позиция улетала вперёд и
-                // текст "не возобновлялся". Экстраполируем максимум 2 секунды.
-                if (drift < 0 || drift > 2000) {
-                    drift = 0;
-                }
-                posMs += (long) (drift * st.getPlaybackSpeed());
+            boolean playing = st.getState() == PlaybackState.STATE_PLAYING;
+            long now = SystemClock.elapsedRealtime();
+            if (playing && seenState && !wasPlaying) {
+                resumedAt = now;
             }
-        }
-
-        // Плеер на старте трека может отдать -1: панель текста в этом случае
-        // не знает, где рисоваться, и не показывается до первой строки.
-        if (posMs < 0) {
-            posMs = 0;
+            wasPlaying = playing;
+            seenState = true;
+            posMs = Timing.position(st.getPosition(), st.getLastPositionUpdateTime(), now,
+                    st.getPlaybackSpeed(), playing, resumedAt, durMs);
         }
 
         // Пока плеер не догнал seek, показываем позицию, куда перемотали.
         long sp = seekPos;
         if (sp >= 0) {
             if (SystemClock.elapsedRealtime() < seekUntil) {
-                posMs = sp;
+                boolean playing = st != null && st.getState() == PlaybackState.STATE_PLAYING;
+                posMs = playing
+                        ? sp + SystemClock.elapsedRealtime() - (seekUntil - 1500) : sp;
                 forcePush = true;
             } else {
                 seekPos = -1;
@@ -601,38 +611,22 @@ public class MediaListener extends NotificationListenerService
 
     public static void togglePlay() {
         MediaListener l = instance;
-        if (l == null || l.controller == null) {
-            return;
-        }
-        try {
-            android.media.session.MediaController.TransportControls tc =
-                    l.controller.getTransportControls();
-            if (isPlaying()) {
-                tc.pause();
-            } else {
-                tc.play();
-            }
-        } catch (Throwable ignored) {
+        if (l != null) {
+            l.fwd(isPlaying() ? 1 : 0);
         }
     }
 
     public static void nextTrack() {
         MediaListener l = instance;
-        if (l != null && l.controller != null) {
-            try {
-                l.controller.getTransportControls().skipToNext();
-            } catch (Throwable ignored) {
-            }
+        if (l != null) {
+            l.fwd(2);
         }
     }
 
     public static void prevTrack() {
         MediaListener l = instance;
-        if (l != null && l.controller != null) {
-            try {
-                l.controller.getTransportControls().skipToPrevious();
-            } catch (Throwable ignored) {
-            }
+        if (l != null) {
+            l.fwd(3);
         }
     }
 
@@ -711,6 +705,9 @@ public class MediaListener extends NotificationListenerService
                                 .setState(st, pos, sp)
                                 .build());
                         lastPushPos = pos;
+                        lastPushWallMs = SystemClock.elapsedRealtime();
+                        jumpGen++;
+                        lastMetaSig = "";
                     }
                 } catch (Throwable ignored) {
                 }
@@ -724,11 +721,26 @@ public class MediaListener extends NotificationListenerService
         proxy.setActive(true);
     }
 
+    /** 0 play, 1 pause, 2 next, 3 previous. */
     private void fwd(int what) {
-        if (controller == null) {
+        MediaController c = controller;
+        if (c == null) {
             return;
         }
-        MediaController.TransportControls tc = controller.getTransportControls();
+        PlaybackState ps = c.getPlaybackState();
+        Log.i(TAG, "fwd " + what + " -> " + c.getPackageName()
+                + " state=" + (ps == null ? -1 : ps.getState())
+                + " actions=" + (ps == null ? 0 : ps.getActions()));
+        // Apple Music: шлём нажатие медиакнопки, как с гарнитуры.
+        if (APPLE_MUSIC.equals(c.getPackageName())) {
+            int[] keys = {KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE,
+                    KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS};
+            if (c.dispatchMediaButtonEvent(new KeyEvent(KeyEvent.ACTION_DOWN, keys[what]))) {
+                c.dispatchMediaButtonEvent(new KeyEvent(KeyEvent.ACTION_UP, keys[what]));
+                return;
+            }
+        }
+        MediaController.TransportControls tc = c.getTransportControls();
         if (what == 0) {
             tc.play();
         } else if (what == 1) {
@@ -780,7 +792,7 @@ public class MediaListener extends NotificationListenerService
             // Маркер только в TITLE: SystemUI сравнивает отображаемое название
             // и перезагружает текст как для новой песни. songName в lyricInfo
             // оставляем чистым, иначе парсер не находит строки.
-            String dispTitle = title + zwsp(Math.min(jumpGen, 8));
+            String dispTitle = title + zwsp(jumpGen % 8);
             MediaMetadata.Builder mb = new MediaMetadata.Builder();
             mb.putText(MediaMetadata.METADATA_KEY_TITLE, dispTitle);
             mb.putText(MediaMetadata.METADATA_KEY_ARTIST, artist);
@@ -824,7 +836,9 @@ public class MediaListener extends NotificationListenerService
         int state = st != null && st.getState() == PlaybackState.STATE_PLAYING
                 ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
 
-        if (state != lastPushState || forcePush) {
+        long expected = lastPushPos + (state == PlaybackState.STATE_PLAYING
+                ? SystemClock.elapsedRealtime() - lastPushWallMs : 0L);
+        if (state != lastPushState || forcePush || Math.abs(posMs - expected) > 700) {
             lastPushState = state;
             lastPushPos = posMs;
             lastPushWallMs = SystemClock.elapsedRealtime();
