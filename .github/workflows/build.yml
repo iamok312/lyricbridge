@@ -1,0 +1,48 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install SDK packages
+        run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "build-tools;35.0.1"
+
+      - name: Build and sign
+        run: |
+          set -euo pipefail
+          BT=$ANDROID_HOME/build-tools/35.0.1
+          PLAT=$ANDROID_HOME/platforms/android-35/android.jar
+          mkdir -p build/gen build/classes build/dex
+          $BT/aapt2 compile --dir res -o build/res.zip
+          $BT/aapt2 link -o build/base.apk -I $PLAT --manifest AndroidManifest.xml --java build/gen build/res.zip
+          javac -encoding UTF-8 -source 11 -target 11 -nowarn \
+            -classpath "$PLAT:$(ls libs/*.jar | paste -sd:)" \
+            -d build/classes $(find src build/gen -name '*.java')
+          $BT/d8 --release --lib $PLAT --min-api 26 --output build/dex \
+            $(find build/classes -name '*.class') libs/*.jar
+          (cd build/dex && zip -q ../base.apk classes.dex)
+          $BT/zipalign -f 4 build/base.apk build/aligned.apk
+          keytool -genkeypair -keystore build/debug.keystore -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          $BT/apksigner sign --ks build/debug.keystore --ks-pass pass:android --key-pass pass:android \
+            --min-sdk-version 26 --out LyricBridge.apk build/aligned.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" LyricBridge.apk --title "LyricBridge build ${{ github.run_number }}" --notes "Built from ${{ github.sha }}"
