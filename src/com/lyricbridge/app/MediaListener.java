@@ -48,6 +48,19 @@ public class MediaListener extends NotificationListenerService
             l.restartAsNewSong();
         }
     }
+    /** Applies a changed timing shift to the track that is playing. */
+    public static void offsetChanged() {
+        MediaListener l = instance;
+        if (l != null) {
+            synchronized (l) {
+                l.offsetMs = Store.offset(l, l.artist, l.title);
+                l.lastIndex = Integer.MIN_VALUE;
+                l.lastMetaSig = "";
+                l.forcePush = true;
+            }
+        }
+    }
+
     private static final String CHANNEL_ID = "lyrics";
     private static final int NOTIF_ID = 42;
 
@@ -55,6 +68,10 @@ public class MediaListener extends NotificationListenerService
 
     private MediaSessionManager sessionManager;
     private MediaController controller;
+    private final PlayClock clock = new PlayClock();
+    private int ticks;
+    /** Lyrics timing shift for the current track, ms; positive = later. */
+    private int offsetMs;
 
     /** Прокси-сессия: публикует наш текст в том же формате, что QQ Music (ucar.*). */
     private MediaSession proxy;
@@ -73,7 +90,6 @@ public class MediaListener extends NotificationListenerService
     private volatile boolean forcePush;
     private long lastPushWallMs;
     private int jumpGen;
-    private int idleTicks;
     private boolean jumpPending;
     /** Счётчик смены обложки: без него sig не менялся при новой картинке того же трека. */
     private int artSeq;
@@ -104,16 +120,10 @@ public class MediaListener extends NotificationListenerService
         @Override
         public void run() {
             try {
-                // Если плеер не найден - периодически перепривязываемся. Без этого
-                // после холодного старта приложение оставалось «мёртвым» до
-                // очистки данных.
-                if (controller == null) {
-                    idleTicks++;
-                    if (idleTicks % 15 == 0) {
-                        bindSessions();
-                    }
-                } else {
-                    idleTicks = 0;
+                // Every ~1.2 s look again at what is playing: the system does not
+                // always report that another app started or got its metadata.
+                if (++ticks % 3 == 0) {
+                    pollSessions();
                 }
                 refresh();
             } catch (Throwable t) {
@@ -127,7 +137,6 @@ public class MediaListener extends NotificationListenerService
     public void onCreate() {
         super.onCreate();
         Log.i(TAG, "service onCreate, pkg=" + getPackageName());
-        connected = true;
         instance = this;
         try {
             if (ShizukuHelper.available() && ShizukuHelper.hasPermission()) {
@@ -179,7 +188,63 @@ public class MediaListener extends NotificationListenerService
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
+        connected = true;
+        Reconnect.schedule(this);
         bindSessions();
+    }
+
+    @Override
+    public void onListenerDisconnected() {
+        connected = false;
+        super.onListenerDisconnected();
+    }
+
+    private void pollSessions() {
+        if (sessionManager == null) {
+            bindSessions();
+            return;
+        }
+        try {
+            onActiveSessionsChanged(sessionManager.getActiveSessions(
+                    new ComponentName(this, MediaListener.class)));
+            MediaMetadata md = controller == null ? null : controller.getMetadata();
+            if (md != null && !trackKey.equals(keyOf(md))) {
+                onTrack(md);
+            }
+        } catch (SecurityException e) {
+            Log.w(TAG, "no notification access", e);
+        }
+    }
+
+    private static String keyOf(MediaMetadata md) {
+        String a = str(md, MediaMetadata.METADATA_KEY_ARTIST);
+        if (a.isEmpty()) {
+            a = str(md, MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
+        }
+        return a + "\u0000" + str(md, MediaMetadata.METADATA_KEY_TITLE);
+    }
+
+    private static boolean playing(MediaController c) {
+        PlaybackState s = c.getPlaybackState();
+        return s != null && (s.getState() == PlaybackState.STATE_PLAYING
+                || s.getState() == PlaybackState.STATE_BUFFERING);
+    }
+
+    /**
+     * Best first: the current player if it is playing, any other playing one,
+     * the current one while paused, then whatever has a track loaded.
+     */
+    private int rank(MediaController c) {
+        boolean current = controller != null
+                && c.getSessionToken().equals(controller.getSessionToken());
+        boolean hasTrack = c.getMetadata() != null;
+        if (hasTrack && playing(c)) {
+            return current ? 5 : 4;
+        }
+        if (hasTrack) {
+            return current ? 3 : 2;
+        }
+        return playing(c) ? 1 : 0;
     }
 
     @Override
@@ -187,18 +252,18 @@ public class MediaListener extends NotificationListenerService
         MediaController picked = null;
         if (controllers != null) {
             String self = getPackageName();
+            java.util.Set<String> excluded = Store.excluded(this);
+            int best = -1;
             for (MediaController c : controllers) {
-                if (c == null || c.getMetadata() == null) {
+                if (c == null || self.equals(c.getPackageName())
+                        || excluded.contains(c.getPackageName())) {
                     continue;
                 }
-                if (self.equals(c.getPackageName())) {
-                    continue;
+                int r = rank(c);
+                if (r > best) {
+                    best = r;
+                    picked = c;
                 }
-                if (Store.excluded(MediaListener.this).contains(c.getPackageName())) {
-                    continue;
-                }
-                picked = c;
-                break;
             }
         }
         if (picked == controller) {
@@ -222,13 +287,27 @@ public class MediaListener extends NotificationListenerService
             }
         }
         controller = picked;
+        // Positions from the previous player mean nothing for the new one.
+        clock.reset();
+        jumpPending = false;
+        seekPos = -1;
+        lastPushState = -1;
+        lastPushWallMs = 0;
         snapPackage = picked == null ? "" : picked.getPackageName();
         if (picked != null) {
             Store.markRecent(this, snapPackage);
         }
         if (controller != null) {
             controller.registerCallback(callback, handler);
-            onTrack(controller.getMetadata());
+            if (controller.getMetadata() != null) {
+                onTrack(controller.getMetadata());
+            } else {
+                trackKey = "";
+                title = "";
+                artist = "";
+                lines = null;
+                lrcRaw = null;
+            }
         } else {
             lines = null;
             title = "";
@@ -262,7 +341,7 @@ public class MediaListener extends NotificationListenerService
         }
         long durLocal = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
 
-        String key = a + "\u0000" + t;
+        String key = keyOf(md);
         boolean newTrack = !key.equals(trackKey);
 
         // Obложку обновляем на КАЖДОМ апдейте метаданных: Tidal присылает
@@ -293,6 +372,7 @@ public class MediaListener extends NotificationListenerService
         trackKey = key;
         title = t;
         artist = a;
+        offsetMs = Store.offset(this, a, t);
         // Смена трека: заставляем заново опубликовать PlaybackState,
         // иначе прогресс и строка текста остаются от предыдущего трека.
         lastPushState = -1;
@@ -498,22 +578,12 @@ public class MediaListener extends NotificationListenerService
         long posMs = 0L;
         PlaybackState st = controller == null ? null : controller.getPlaybackState();
         if (st != null) {
-            posMs = st.getPosition();
-            if (st.getState() == PlaybackState.STATE_PLAYING) {
-                long drift = SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime();
-                // После долгой паузы drift огромный: позиция улетала вперёд и
-                // текст "не возобновлялся". Экстраполируем максимум 2 секунды.
-                if (drift < 0 || drift > 2000) {
-                    drift = 0;
-                }
-                posMs += (long) (drift * st.getPlaybackSpeed());
+            posMs = clock.position(st.getState() == PlaybackState.STATE_PLAYING,
+                    st.getPosition(), st.getLastPositionUpdateTime(),
+                    st.getPlaybackSpeed(), SystemClock.elapsedRealtime());
+            if (durMs > 0 && posMs > durMs) {
+                posMs = durMs;
             }
-        }
-
-        // Плеер на старте трека может отдать -1: панель текста в этом случае
-        // не знает, где рисоваться, и не показывается до первой строки.
-        if (posMs < 0) {
-            posMs = 0;
         }
 
         // Пока плеер не догнал seek, показываем позицию, куда перемотали.
@@ -562,7 +632,7 @@ public class MediaListener extends NotificationListenerService
 
         String line = null;
         List<Lrc.Line> cur = lines;
-        int idx = Lrc.indexAt(cur, posMs);
+        int idx = Lrc.indexAt(cur, posMs - offsetMs);
         if (cur != null && idx >= 0 && idx < cur.size()) {
             line = cur.get(idx).text;
         }
@@ -768,6 +838,7 @@ public class MediaListener extends NotificationListenerService
         // После перезапуска трека метаданные переопубликуются с невидимым
         // маркером (см. dispTitle) - SystemUI видит "новую песню" и заново
         // инициализирует слой текста.
+        raw = Lrc.shift(raw, offsetMs);
         ensureProxy();
         String head = line != null && !line.isEmpty() ? line : title;
 
@@ -1124,6 +1195,15 @@ public class MediaListener extends NotificationListenerService
             proxy = null;
         }
         stopSilentAudio();
+        if (instance == this) {
+            instance = null;
+            connected = false;
+            snapTitle = "";
+            snapArtist = "";
+            snapPackage = "";
+            snapPlaying = false;
+            snapArt = null;
+        }
         super.onDestroy();
     }
 }

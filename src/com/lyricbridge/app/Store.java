@@ -138,6 +138,21 @@ public final class Store {
         p(c).edit().putString("recent", a.toString()).apply();
     }
 
+    // ---- lyrics timing shift per track, ms; positive = later ----
+
+    public static int offset(Context c, String artist, String title) {
+        return p(c).getInt("off:" + trackKey(artist, title), 0);
+    }
+
+    public static void setOffset(Context c, String artist, String title, int ms) {
+        String key = "off:" + trackKey(artist, title);
+        if (ms == 0) {
+            p(c).edit().remove(key).apply();
+        } else {
+            p(c).edit().putInt(key, Math.max(-15000, Math.min(15000, ms))).apply();
+        }
+    }
+
     // ---- закреплённые тексты (выбор пользователя или локальный файл) ----
 
     /** Ключ трека без длительности: работает в любом плеере. */

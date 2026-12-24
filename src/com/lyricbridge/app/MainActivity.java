@@ -81,6 +81,7 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         ShizukuHelper.init(this);
+        Reconnect.schedule(this);
         showTab(0);
         checkUpdates();
         askNotifications();
@@ -151,7 +152,7 @@ public class MainActivity extends Activity {
     private boolean shizukuPollArmed;
     private boolean shizukuPermAsked;
     private boolean updateChecked;
-    private static final String CURRENT_VERSION = "0.6.1";
+    private static final String CURRENT_VERSION = "0.6.2";
     private static final String RELEASES_API =
             "https://api.github.com/repos/ShadowBonn21/lyricbridge/releases/latest";
     private LinearLayout warnBlock;
@@ -198,6 +199,7 @@ public class MainActivity extends Activity {
         if (warnBlock != null) {
             warnBlock.setVisibility(MediaListener.connected ? View.GONE : View.VISIBLE);
         }
+        updateOffsetLine();
         updateProgress();
     }
 
@@ -340,6 +342,9 @@ public class MainActivity extends Activity {
                 }
             });
             warnBlock.addView(go);
+            Button again = Ui.tonal(this, t("Переподключить", "Reconnect now"));
+            again.setOnClickListener(v -> reconnectNow());
+            warnBlock.addView(again);
         }
         content.addView(warnBlock);
         warnBlock.setVisibility(MediaListener.connected ? View.GONE : View.VISIBLE);
@@ -482,6 +487,7 @@ public class MainActivity extends Activity {
         });
         content.addView(card);
         refreshPlayerUi();
+        buildTimingCard();
 
         Button file = Ui.filled(this, t("Загрузить .lrc файл", "Load .lrc file"));
         file.setOnClickListener(new View.OnClickListener() {
@@ -519,6 +525,73 @@ public class MainActivity extends Activity {
                 "If lyrics are not found automatically, pick a .lrc file or choose a variant from the database. "
                         + "Your choice is stored permanently for this track in any player.")));
         content.addView(tip);
+    }
+
+    private TextView offsetLine;
+    private String shownOffset = "";
+
+    private void buildTimingCard() {
+        LinearLayout box = Ui.card(this);
+        offsetLine = Ui.body(this, "");
+        shownOffset = "";
+        box.addView(offsetLine);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        String[] labels = {t("Раньше 0,5 с", "Earlier 0.5 s"), t("Сброс", "Reset"),
+                t("Позже 0,5 с", "Later 0.5 s")};
+        int[] steps = {-500, 0, 500};
+        for (int i = 0; i < steps.length; i++) {
+            final int step = steps[i];
+            Button b = Ui.tonal(this, labels[i]);
+            b.setOnClickListener(v -> changeOffset(step));
+            LinearLayout.LayoutParams lp = weight();
+            lp.leftMargin = Ui.dp(this, 3);
+            lp.rightMargin = Ui.dp(this, 3);
+            row.addView(b, lp);
+        }
+        box.addView(row);
+        content.addView(box);
+        updateOffsetLine();
+    }
+
+    private void changeOffset(int step) {
+        String a = MediaListener.snapArtist;
+        String s = MediaListener.snapTitle;
+        if (s == null || s.isEmpty()) {
+            toast(t("Сначала включите трек в плеере", "Play a track first"));
+            return;
+        }
+        Store.setOffset(this, a, s, step == 0 ? 0 : Store.offset(this, a, s) + step);
+        MediaListener.offsetChanged();
+        updateOffsetLine();
+    }
+
+    private void updateOffsetLine() {
+        if (offsetLine == null) {
+            return;
+        }
+        int ms = Store.offset(this, MediaListener.snapArtist, MediaListener.snapTitle);
+        String value = ms == 0 ? "0" : String.format(java.util.Locale.US, "%+.1f", ms / 1000f);
+        String text = t("Сдвиг текста для этого трека: " + value + " с",
+                "Lyrics timing for this track: " + value + " s");
+        if (!text.equals(shownOffset)) {
+            shownOffset = text;
+            offsetLine.setText(text);
+        }
+    }
+
+    private void reconnectNow() {
+        if (!Reconnect.granted(this)) {
+            openIntent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+            return;
+        }
+        Reconnect.force(this);
+        ui.postDelayed(() -> {
+            toast(MediaListener.connected ? t("Служба подключена", "Service connected")
+                    : t("Не подключилась. Проверьте автозапуск приложения",
+                    "Still not connected. Check that auto launch is allowed"));
+            showTab(tab);
+        }, 2000);
     }
 
     private String trackText() {
@@ -797,32 +870,17 @@ public class MainActivity extends Activity {
         content.addView(card);
 
         Button rebind = Ui.filled(this, t("Перепривязать службу", "Rebind service"));
-        rebind.setOnClickListener(v -> {
-            android.service.notification.NotificationListenerService.requestRebind(
-                    new android.content.ComponentName(this, MediaListener.class));
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                if (MediaListener.connected) {
-                    toast(t("Служба подключена", "Service connected"));
-                } else {
-                    try {
-                        startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
-                    } catch (Throwable ignored) {
-                    }
-                }
-                showTab(1);
-            }, 1800);
-        });
+        rebind.setOnClickListener(v -> reconnectNow());
         content.addView(rebind);
 
         content.addView(Ui.section(this, "SHIZUKU"));
         LinearLayout shCard = Ui.card(this);
         String shState;
         if (!ShizukuHelper.available()) {
-            shState = t("Shizuku не запущен. Установите и запустите Shizuku (через отладку по USB), "
-                    + "затем нажмите «Подключить». Это позволит приложению само привязывать службу "
-                    + "после перезагрузки.", "Shizuku is not running. Install and start Shizuku (via USB "
-                    + "debugging), then press Connect. This lets the app bind its service automatically "
-                    + "after a reboot.");
+            shState = t("Shizuku не запущен. Он не обязателен: приложение переподключается "
+                    + "само, отладка и режим разработчика не нужны.", "Shizuku is not running. It is "
+                    + "optional: the app reconnects by itself, with no USB debugging or developer "
+                    + "options.");
         } else if (ShizukuHelper.hasPermission()) {
             shState = t("Shizuku подключён, разрешение выдано.", "Shizuku connected, permission granted.");
         } else {
@@ -1102,7 +1160,7 @@ public class MainActivity extends Activity {
     private void buildAboutTab() {
         content.addView(Ui.section(this, t("О ПРОГРАММЕ", "ABOUT")));
         LinearLayout card = Ui.card(this);
-        TextView name = Ui.body(this, "LyricBridge v0.6.1 Beta");
+        TextView name = Ui.body(this, "LyricBridge v0.6.2 Beta");
         name.setTextColor(Ui.onSurface(this));
         name.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(name);
@@ -1234,11 +1292,7 @@ public class MainActivity extends Activity {
         super.onResume();
         ui.post(refresher);
         ui.post(fastTick);
-        try {
-            android.service.notification.NotificationListenerService.requestRebind(
-                    new android.content.ComponentName(this, MediaListener.class));
-        } catch (Throwable ignored) {
-        }
+        Reconnect.ensure(this, null);
         if (ShizukuHelper.available() && ShizukuHelper.hasPermission()) {
             new Thread(() -> ShizukuHelper.bindSelf(this), "shizuku-bind").start();
         }

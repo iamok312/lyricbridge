@@ -77,6 +77,22 @@ public final class Lrc {
         return String.format(java.util.Locale.US, "[%02d:%02d.%02d]", min, sec, cs);
     }
 
+    /** Moves every timestamp by deltaMs. Tags at 0 (the title line) stay put. */
+    public static String shift(String raw, long deltaMs) {
+        if (raw == null || deltaMs == 0) {
+            return raw;
+        }
+        Matcher m = TIME.matcher(raw);
+        StringBuffer out = new StringBuffer();
+        while (m.find()) {
+            long ms = parse(m.group() + "x").get(0).timeMs;
+            m.appendReplacement(out,
+                    Matcher.quoteReplacement(timeTag(ms == 0 ? 0 : ms + deltaMs)));
+        }
+        m.appendTail(out);
+        return out.toString();
+    }
+
     public static int indexAt(List<Line> lines, long posMs) {
         if (lines == null || lines.isEmpty()) {
             return -1;
