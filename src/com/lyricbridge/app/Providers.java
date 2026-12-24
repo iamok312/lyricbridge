@@ -28,7 +28,8 @@ public final class Providers {
     }
 
     /** Основной путь: возвращает LRC или null. */
-    public static String resolve(Context c, String artist, String title, long durSec, String sessionLrc) {
+    public static String resolve(Context c, String artist, String title, String album,
+                                 long durSec, String sessionLrc) {
         String pinned = Store.assigned(c, artist, title);
         if (pinned != null && !pinned.trim().isEmpty()) {
             return pinned;
@@ -41,7 +42,7 @@ public final class Providers {
                 continue;
             }
             if ("lrclib".equals(p.type)) {
-                String lrc = LyricsApi.fetch(artist, title, durSec);
+                String lrc = LyricsApi.fetch(artist, title, album, durSec);
                 if (lrc != null && !lrc.trim().isEmpty()) {
                     return lrc;
                 }

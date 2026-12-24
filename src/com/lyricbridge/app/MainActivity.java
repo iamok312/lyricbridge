@@ -152,7 +152,7 @@ public class MainActivity extends Activity {
     private boolean shizukuPollArmed;
     private boolean shizukuPermAsked;
     private boolean updateChecked;
-    private static final String CURRENT_VERSION = "0.6.2";
+    private static final String CURRENT_VERSION = "0.6.3";
     private static final String RELEASES_API =
             "https://api.github.com/repos/ShadowBonn21/lyricbridge/releases/latest";
     private LinearLayout warnBlock;
@@ -873,6 +873,16 @@ public class MainActivity extends Activity {
         rebind.setOnClickListener(v -> reconnectNow());
         content.addView(rebind);
 
+        Button report = Ui.tonal(this, t("Скопировать сведения о плеере", "Copy player info"));
+        report.setOnClickListener(v -> {
+            android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("LyricBridge",
+                    MediaListener.report()));
+            toast(t("Скопировано", "Copied"));
+        });
+        content.addView(report);
+
         content.addView(Ui.section(this, "SHIZUKU"));
         LinearLayout shCard = Ui.card(this);
         String shState;
@@ -1160,7 +1170,7 @@ public class MainActivity extends Activity {
     private void buildAboutTab() {
         content.addView(Ui.section(this, t("О ПРОГРАММЕ", "ABOUT")));
         LinearLayout card = Ui.card(this);
-        TextView name = Ui.body(this, "LyricBridge v0.6.2 Beta");
+        TextView name = Ui.body(this, "LyricBridge v0.6.3 Beta");
         name.setTextColor(Ui.onSurface(this));
         name.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(name);

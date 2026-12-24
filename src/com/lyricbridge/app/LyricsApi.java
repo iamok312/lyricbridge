@@ -29,6 +29,21 @@ public final class LyricsApi {
     private LyricsApi() {
     }
 
+    /** Tries the exact release first: versions of a song differ in timing. */
+    public static String fetch(String artist, String title, String album, long durationSec) {
+        if (title != null && artist != null && album != null && !album.trim().isEmpty()
+                && durationSec > 0) {
+            String body = get("https://lrclib.net/api/get?track_name=" + enc(title.trim())
+                    + "&artist_name=" + enc(artist.trim()) + "&album_name=" + enc(album.trim())
+                    + "&duration=" + durationSec);
+            String synced = body == null ? null : jsonString(body, "syncedLyrics");
+            if (synced != null && !synced.trim().isEmpty()) {
+                return synced;
+            }
+        }
+        return fetch(artist, title, durationSec);
+    }
+
     public static String fetch(String artist, String title, long durationSec) {
         if (title == null || title.trim().isEmpty()) {
             return null;

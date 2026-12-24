@@ -93,6 +93,22 @@ public final class Lrc {
         return out.toString();
     }
 
+    /**
+     * The lock screen needs a line from the very start. Adds the title (and a
+     * note mark during a long intro) without moving any real line.
+     */
+    public static String withIntro(String raw, String title) {
+        List<Line> lines = parse(raw);
+        if (lines.isEmpty() || lines.get(0).timeMs <= 0) {
+            return raw;
+        }
+        String head = "[00:00.00]" + title + "\n";
+        if (lines.get(0).timeMs > 1500) {
+            head += "[00:00.50]\u266a\n";
+        }
+        return head + raw;
+    }
+
     public static int indexAt(List<Line> lines, long posMs) {
         if (lines == null || lines.isEmpty()) {
             return -1;

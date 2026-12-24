@@ -12,11 +12,13 @@ import android.media.session.MediaController;
 import android.media.session.MediaSession;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.service.notification.NotificationListenerService;
 import android.util.Log;
+import android.view.KeyEvent;
 
 import java.util.List;
 
@@ -70,6 +72,10 @@ public class MediaListener extends NotificationListenerService
     private MediaController controller;
     private final PlayClock clock = new PlayClock();
     private int ticks;
+    private String albumName = "";
+    private String lyricsSource = "none yet";
+    private String lastButton = "none received";
+    private long lastButtonAt;
     /** Lyrics timing shift for the current track, ms; positive = later. */
     private int offsetMs;
 
@@ -208,7 +214,8 @@ public class MediaListener extends NotificationListenerService
             onActiveSessionsChanged(sessionManager.getActiveSessions(
                     new ComponentName(this, MediaListener.class)));
             MediaMetadata md = controller == null ? null : controller.getMetadata();
-            if (md != null && !trackKey.equals(keyOf(md))) {
+            if (md != null && (!trackKey.equals(keyOf(md))
+                    || (durMs <= 0 && md.getLong(MediaMetadata.METADATA_KEY_DURATION) > 0))) {
                 onTrack(md);
             }
         } catch (SecurityException e) {
@@ -366,9 +373,19 @@ public class MediaListener extends NotificationListenerService
             artSeq++;
         }
 
+        String alb = str(md, MediaMetadata.METADATA_KEY_ALBUM);
         if (!newTrack) {
+            // Some players send the length after the title. Without it the
+            // lyrics of a different version can be picked, so search again.
+            if (durLocal > 0 && Math.abs(durLocal - durMs) > 2000) {
+                durMs = durLocal;
+                albumName = alb;
+                snapDurSec = durLocal / 1000L;
+                fetchLyrics(artist, title, snapDurSec, lastSessionLrc);
+            }
             return;
         }
+        albumName = alb;
         trackKey = key;
         title = t;
         artist = a;
@@ -404,10 +421,8 @@ public class MediaListener extends NotificationListenerService
             if (cached != null) {
                 List<Lrc.Line> parsedCache = Lrc.parse(cached);
                 if (!parsedCache.isEmpty()) {
-                    if (parsedCache.get(0).timeMs > 0) {
-                        cached = "[00:00.00]" + t + "\n" + cached;
-                        parsedCache = Lrc.parse(cached);
-                    }
+                    cached = Lrc.withIntro(cached, t);
+                    parsedCache = Lrc.parse(cached);
                     lines = parsedCache;
                     lrcRaw = cached;
                     forcePush = true;
@@ -462,44 +477,38 @@ public class MediaListener extends NotificationListenerService
     /** Загружает текст трека: кэш -> сеть -> публикация. */
     private void fetchLyrics(final String fa, final String ft, final long fsec, final String session) {
         final int myGen = ++fetchGen;
+        final String album = albumName;
         new Thread(new Runnable() {
             @Override
             public void run() {
                 // 1) закреплённый пользователем текст, 2) текст из плеера,
                 // 3) кэш, 4) провайдеры по порядку.
                 String raw = Store.assigned(MediaListener.this, fa, ft);
+                String source = "chosen by you";
                 if (raw == null && session != null && !session.trim().isEmpty()) {
                     raw = session;
+                    source = "from the player";
                 }
                 if (raw == null) {
                     raw = readCache(fa, ft, fsec);
+                    source = "saved earlier";
                 }
                 if (raw == null) {
-                    raw = Providers.resolve(MediaListener.this, fa, ft, fsec, null);
+                    raw = Providers.resolve(MediaListener.this, fa, ft, album, fsec, null);
+                    source = raw == null ? "not found" : "online";
                     if (raw != null) {
                         writeCache(fa, ft, fsec, raw);
                     }
                 }
-                List<Lrc.Line> parsed = Lrc.parse(raw);
-                // ColorOS при индексе 0 показывает название песни, а не строку
-                // текста (getCurrentLyric -> getSongInfo). Чтобы на вступлении
-                // на экране был текст, ставим на 0 название, на 0.5 с — первую
-                // строку, а её оригинал из списка убираем (без дубликата).
-                if (parsed.size() > 0 && parsed.get(0).timeMs > 0) {
-                    StringBuilder sb = new StringBuilder();
-                    sb.append("[00:00.00]").append(ft).append('\n');
-                    sb.append("[00:00.50]").append(parsed.get(0).text).append('\n');
-                    for (int i = 1; i < parsed.size(); i++) {
-                        Lrc.Line ln = parsed.get(i);
-                        sb.append(Lrc.timeTag(ln.timeMs)).append(ln.text).append('\n');
-                    }
-                    raw = sb.toString();
-                    parsed = Lrc.parse(raw);
+                if (raw != null) {
+                    raw = Lrc.withIntro(raw, ft);
                 }
+                List<Lrc.Line> parsed = Lrc.parse(raw);
                 synchronized (MediaListener.this) {
                     if (myGen != fetchGen) {
                         return;
                     }
+                    lyricsSource = source;
                     if (parsed.isEmpty() && !ft.isEmpty()) {
                         // Текст не нашёлся: оставляем строку с названием,
                         // иначе панель гаснет и больше не появляется.
@@ -513,6 +522,9 @@ public class MediaListener extends NotificationListenerService
                         lrcRaw = parsed.isEmpty() ? null : raw;
                         status = parsed.isEmpty() ? "\u0422\u0435\u043a\u0441\u0442 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d" : "";
                     }
+                    // Publish the new text now, not at the next line change.
+                    lastIndex = Integer.MIN_VALUE;
+                    lastMetaSig = "";
                 }
             }
         }, "lyrics-fetch").start();
@@ -671,38 +683,22 @@ public class MediaListener extends NotificationListenerService
 
     public static void togglePlay() {
         MediaListener l = instance;
-        if (l == null || l.controller == null) {
-            return;
-        }
-        try {
-            android.media.session.MediaController.TransportControls tc =
-                    l.controller.getTransportControls();
-            if (isPlaying()) {
-                tc.pause();
-            } else {
-                tc.play();
-            }
-        } catch (Throwable ignored) {
+        if (l != null) {
+            l.fwd(isPlaying() ? 1 : 0);
         }
     }
 
     public static void nextTrack() {
         MediaListener l = instance;
-        if (l != null && l.controller != null) {
-            try {
-                l.controller.getTransportControls().skipToNext();
-            } catch (Throwable ignored) {
-            }
+        if (l != null) {
+            l.fwd(2);
         }
     }
 
     public static void prevTrack() {
         MediaListener l = instance;
-        if (l != null && l.controller != null) {
-            try {
-                l.controller.getTransportControls().skipToPrevious();
-            } catch (Throwable ignored) {
-            }
+        if (l != null) {
+            l.fwd(3);
         }
     }
 
@@ -756,6 +752,7 @@ public class MediaListener extends NotificationListenerService
 
             @Override
             public void onSeekTo(long pos) {
+                note("seek: sent");
                 if (controller != null) {
                     controller.getTransportControls().seekTo(pos);
                 }
@@ -794,20 +791,116 @@ public class MediaListener extends NotificationListenerService
         proxy.setActive(true);
     }
 
-    private void fwd(int what) {
-        if (controller == null) {
+    private static final String[] BUTTONS = {"play", "pause", "next", "previous"};
+    private static final int[] KEYS = {KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS};
+
+    /** Sends a button to the real player; if nothing happens, tries a media key. */
+    private void fwd(final int what) {
+        final MediaController c = controller;
+        if (c == null) {
+            note(BUTTONS[what] + ": no player");
             return;
         }
-        MediaController.TransportControls tc = controller.getTransportControls();
-        if (what == 0) {
-            tc.play();
-        } else if (what == 1) {
-            tc.pause();
-        } else if (what == 2) {
-            tc.skipToNext();
-        } else {
-            tc.skipToPrevious();
+        final String key = c.getMetadata() == null ? "" : keyOf(c.getMetadata());
+        final long pos = positionOf(c);
+        try {
+            MediaController.TransportControls tc = c.getTransportControls();
+            if (what == 0) {
+                tc.play();
+            } else if (what == 1) {
+                tc.pause();
+            } else if (what == 2) {
+                tc.skipToNext();
+            } else {
+                tc.skipToPrevious();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "transport", t);
         }
+        note(BUTTONS[what] + ": sent");
+        final long wait = what < 2 ? 700 : 1500;
+        handler.postDelayed(() -> {
+            if (tookEffect(c, what, key, pos)) {
+                note(BUTTONS[what] + ": worked");
+                return;
+            }
+            c.dispatchMediaButtonEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KEYS[what]));
+            c.dispatchMediaButtonEvent(new KeyEvent(KeyEvent.ACTION_UP, KEYS[what]));
+            handler.postDelayed(() -> note(BUTTONS[what] + (tookEffect(c, what, key, pos)
+                    ? ": worked as media key" : ": ignored by the player")), wait);
+        }, wait);
+    }
+
+    private static long positionOf(MediaController c) {
+        PlaybackState s = c.getPlaybackState();
+        return s == null ? 0 : s.getPosition();
+    }
+
+    private static boolean tookEffect(MediaController c, int what, String key, long pos) {
+        if (what == 0) {
+            return playing(c);
+        }
+        if (what == 1) {
+            return !playing(c);
+        }
+        PlaybackState s = c.getPlaybackState();
+        MediaMetadata md = c.getMetadata();
+        // Any sign of a change counts, so that one press never skips twice.
+        return (md != null && !keyOf(md).equals(key))
+                || positionOf(c) < pos - 1000
+                || (s != null && s.getState() != PlaybackState.STATE_PLAYING
+                        && s.getState() != PlaybackState.STATE_PAUSED);
+    }
+
+    private void note(String what) {
+        lastButton = what;
+        lastButtonAt = SystemClock.elapsedRealtime();
+    }
+
+    /** Plain-text report for working out problems without a computer. */
+    public static String report() {
+        StringBuilder b = new StringBuilder("LyricBridge 0.6.3, Android ")
+                .append(Build.VERSION.RELEASE).append('\n');
+        MediaListener l = instance;
+        if (l == null || !connected) {
+            return b.append("service not connected").toString();
+        }
+        try {
+            for (MediaController c : l.sessionManager.getActiveSessions(
+                    new ComponentName(l, MediaListener.class))) {
+                if (l.getPackageName().equals(c.getPackageName())) {
+                    continue;
+                }
+                boolean chosen = l.controller != null
+                        && c.getSessionToken().equals(l.controller.getSessionToken());
+                b.append(chosen ? "* " : "- ").append(c.getPackageName());
+                PlaybackState s = c.getPlaybackState();
+                if (s != null) {
+                    b.append(" state=").append(s.getState())
+                            .append(" pos=").append(s.getPosition())
+                            .append(" age=").append(SystemClock.elapsedRealtime()
+                                    - s.getLastPositionUpdateTime())
+                            .append(" speed=").append(s.getPlaybackSpeed())
+                            .append(" actions=").append(Long.toHexString(s.getActions()));
+                }
+                MediaMetadata md = c.getMetadata();
+                if (md != null) {
+                    b.append(" len=").append(md.getLong(MediaMetadata.METADATA_KEY_DURATION));
+                }
+                b.append('\n');
+            }
+        } catch (Throwable t) {
+            b.append("sessions: ").append(t).append('\n');
+        }
+        b.append("lyrics: ").append(l.lyricsSource)
+                .append(", timing shift ").append(l.offsetMs).append(" ms\n");
+        b.append("last button: ").append(l.lastButton);
+        if (l.lastButtonAt > 0) {
+            b.append(", ").append((SystemClock.elapsedRealtime() - l.lastButtonAt) / 1000)
+                    .append(" s ago");
+        }
+        return b.toString();
     }
 
     /**
@@ -895,7 +988,12 @@ public class MediaListener extends NotificationListenerService
         int state = st != null && st.getState() == PlaybackState.STATE_PLAYING
                 ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
 
-        if (state != lastPushState || forcePush) {
+        // The lock screen counts on from what it was last told. Correct it when
+        // the player turns out to be somewhere else.
+        long since = SystemClock.elapsedRealtime() - lastPushWallMs;
+        boolean drifted = state == PlaybackState.STATE_PLAYING && since > 1500
+                && Math.abs(posMs - (lastPushPos + since)) > 700;
+        if (state != lastPushState || forcePush || drifted) {
             lastPushState = state;
             lastPushPos = posMs;
             lastPushWallMs = SystemClock.elapsedRealtime();
@@ -1043,7 +1141,7 @@ public class MediaListener extends NotificationListenerService
 
     /** Дисковый кэш текстов: один файл на трек. */
     private java.io.File cacheFile(String artist, String title, long durSec) {
-        String key = "v5|" + (artist == null ? "" : artist) + "|" + (title == null ? "" : title)
+        String key = "v6|" + (artist == null ? "" : artist) + "|" + (title == null ? "" : title)
                 + "|" + durSec;
         String name = Integer.toHexString(key.hashCode()) + ".lrc";
         java.io.File dir = new java.io.File(getFilesDir(), "lyrics");
